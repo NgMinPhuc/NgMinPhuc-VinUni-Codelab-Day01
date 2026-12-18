@@ -13,6 +13,14 @@ import os
 import time
 from typing import Any, Callable
 
+# Load API keys from a local .env file if python-dotenv is available.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover - optional dependency
+    pass
+
 # ---------------------------------------------------------------------------
 # Estimated costs per 1M INPUT & OUTPUT tokens (USD) as of March 2026
 # Vietnamese text generally consumes ~1.5x - 2.0x more tokens than English due to Unicode/diacritics.
@@ -29,8 +37,34 @@ PRICING_1M_TOKENS = {
 # Standard Model Identifiers
 OPENAI_MODEL = "gpt-4o"
 OPENAI_MINI_MODEL = "gpt-4o-mini"
-GEMINI_MODEL = "gemini-2.5-flash"
+# gemini-2.5-flash is closed to new Google accounts; override via GEMINI_MODEL in .env
+# (e.g. GEMINI_MODEL=gemini-3.5-flash). Default kept for the course's tests/pricing table.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 ANTHROPIC_MODEL = "claude-3-5-haiku"
+
+# Number of past user/assistant turns the chatbot keeps as context.
+CHAT_HISTORY_TURNS = 3
+
+
+def _gemini_thinking_config(model: str):
+    """Disable 'thinking' so max_tokens is spent on the answer, not hidden reasoning.
+
+    Newer Gemini Flash models think by default and can exhaust a small max_tokens
+    budget before writing any text. Pro models cannot disable thinking, so skip them.
+    """
+    from google.genai import types
+
+    return None if "pro" in model else types.ThinkingConfig(thinking_budget=0)
+
+
+def _calculate_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    """Return the USD cost of a call using PRICING_1M_TOKENS.
+
+    Models missing from the table (e.g. a newer Gemini set via GEMINI_MODEL) are
+    estimated with gemini-2.5-flash rates, so treat that cost as approximate.
+    """
+    rates = PRICING_1M_TOKENS.get(model) or PRICING_1M_TOKENS["gemini-2.5-flash"]
+    return (input_tokens * rates["input"] + output_tokens * rates["output"]) / 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -59,15 +93,27 @@ def call_openai(
             - response_text (str)
             - latency_seconds (float)
             - usage (dict with keys: 'input_tokens', 'output_tokens')
-
-    Hint:
-        from openai import OpenAI
-        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        # response.usage contains input_tokens and output_tokens (prompt_tokens/completion_tokens)
     """
-    # TODO: Import OpenAI, instantiate client, call chat.completions.create with parameters,
-    #       measure execution start/end time, extract text and token usage, and return them.
-    raise NotImplementedError("Implement call_openai")
+    import openai
+
+    client = openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+
+    start = time.perf_counter()
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+    )
+    latency = time.perf_counter() - start
+
+    text = response.choices[0].message.content or ""
+    usage = {
+        "input_tokens": response.usage.prompt_tokens,
+        "output_tokens": response.usage.completion_tokens,
+    }
+    return text, latency, usage
 
 
 # ---------------------------------------------------------------------------
@@ -96,26 +142,32 @@ def call_gemini(
             - response_text (str)
             - latency_seconds (float)
             - usage (dict with keys: 'input_tokens', 'output_tokens')
-
-    Hint:
-        Option A (New Google GenAI SDK):
-            from google import genai
-            from google.genai import types
-            client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-            # Configure using types.GenerateContentConfig
-            
-        Option B (Legacy Google GenerativeAI SDK):
-            import google.generativeai as genai
-            genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-            model_inst = genai.GenerativeModel(model)
-            # Configure using genai.types.GenerationConfig
-            
-        Ensure your usage dictionary extracts 'input_tokens' and 'output_tokens' 
-        from the response metadata (e.g. response.usage_metadata).
     """
-    # TODO: Initialize Gemini client, set config parameters, call generate_content,
-    #       measure latency, extract response text and usage metadata, and return the tuple.
-    raise NotImplementedError("Implement call_gemini")
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    config = types.GenerateContentConfig(
+        temperature=temperature,
+        top_p=top_p,
+        max_output_tokens=max_tokens,
+        thinking_config=_gemini_thinking_config(model),
+    )
+
+    start = time.perf_counter()
+    response = client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=config,
+    )
+    latency = time.perf_counter() - start
+
+    metadata = response.usage_metadata
+    usage = {
+        "input_tokens": (metadata.prompt_token_count or 0) if metadata else 0,
+        "output_tokens": (metadata.candidates_token_count or 0) if metadata else 0,
+    }
+    return response.text or "", latency, usage
 
 
 # ---------------------------------------------------------------------------
@@ -144,15 +196,27 @@ def call_anthropic(
             - response_text (str)
             - latency_seconds (float)
             - usage (dict with keys: 'input_tokens', 'output_tokens')
-
-    Hint:
-        import anthropic
-        client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-        # response.usage contains input_tokens and output_tokens
     """
-    # TODO: Initialize Anthropic client, create message, measure latency,
-    #       extract content text and usage statistics, and return the tuple.
-    raise NotImplementedError("Implement call_anthropic")
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+
+    start = time.perf_counter()
+    response = client.messages.create(
+        model=model,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    latency = time.perf_counter() - start
+
+    text = "".join(getattr(block, "text", "") for block in response.content)
+    usage = {
+        "input_tokens": response.usage.input_tokens,
+        "output_tokens": response.usage.output_tokens,
+    }
+    return text, latency, usage
 
 
 # ---------------------------------------------------------------------------
@@ -163,8 +227,6 @@ def compare_models(prompt: str) -> dict:
     Call OpenAI (gpt-4o), OpenAI Mini (gpt-4o-mini), and Gemini 2.5 Flash (gemini-2.5-flash)
     with the same prompt and return a structured comparison dictionary.
 
-    Calculate the exact USD token cost for input + output using the prices in PRICING_1M_TOKENS.
-
     Args:
         prompt: The user message to send to all models.
 
@@ -174,13 +236,25 @@ def compare_models(prompt: str) -> dict:
             - "gpt4o_mini": { "response": str, "latency": float, "cost": float, "input_tokens": int, "output_tokens": int }
             - "gemini_flash": { "response": str, "latency": float, "cost": float, "input_tokens": int, "output_tokens": int }
     """
-    # TODO: Call call_openai with default gpt-4o model
-    # TODO: Call call_openai with gpt-4o-mini model
-    # TODO: Call call_gemini with default gemini-2.5-flash model
-    # TODO: Calculate costs exactly based on input and output token counts using PRICING_1M_TOKENS
-    #       Formula: Cost = (input_tokens * input_rate_per_1M + output_tokens * output_rate_per_1M) / 1,000,000
-    # TODO: Assemble and return the comparison dictionary.
-    raise NotImplementedError("Implement compare_models")
+    runs = [
+        ("gpt4o", OPENAI_MODEL, lambda: call_openai(prompt)),
+        ("gpt4o_mini", OPENAI_MINI_MODEL, lambda: call_openai(prompt, model=OPENAI_MINI_MODEL)),
+        ("gemini_flash", GEMINI_MODEL, lambda: call_gemini(prompt)),
+    ]
+
+    result: dict = {}
+    for key, model, call in runs:
+        text, latency, usage = call()
+        input_tokens = usage["input_tokens"]
+        output_tokens = usage["output_tokens"]
+        result[key] = {
+            "response": text,
+            "latency": latency,
+            "cost": _calculate_cost(model, input_tokens, output_tokens),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -194,14 +268,53 @@ def streaming_chatbot() -> None:
         - Streams response tokens from Gemini 2.5 Flash as they arrive.
         - Maintains the last 3 turns of conversation history for context.
         - Typing 'quit' or 'exit' ends the session.
-
-    Hints:
-        - Maintain a history list of conversation turns.
-        - Check how to stream responses using client.chats or model.generate_content(..., stream=True).
-        - Keep history limited to the last 3 turns to optimize context window and costs.
     """
-    # TODO: Setup interactive session, prompt user for input, stream response, and update history.
-    raise NotImplementedError("Implement streaming_chatbot")
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    # Each turn is a (user_text, model_text) pair.
+    history: list[tuple[str, str]] = []
+
+    while True:
+        try:
+            user_input = input("You: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nGoodbye!")
+            break
+
+        if user_input.lower() in {"quit", "exit"}:
+            print("Goodbye!")
+            break
+        if not user_input:
+            continue
+
+        contents: list = []
+        for past_user, past_model in history:
+            contents.append(types.Content(role="user", parts=[types.Part(text=past_user)]))
+            contents.append(types.Content(role="model", parts=[types.Part(text=past_model)]))
+        contents.append(types.Content(role="user", parts=[types.Part(text=user_input)]))
+
+        print("Gemini: ", end="", flush=True)
+        reply_parts: list[str] = []
+        try:
+            for chunk in client.models.generate_content_stream(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    thinking_config=_gemini_thinking_config(GEMINI_MODEL),
+                ),
+            ):
+                if chunk.text:
+                    print(chunk.text, end="", flush=True)
+                    reply_parts.append(chunk.text)
+        except Exception as e:  # keep the session alive on transient API errors
+            print(f"\n[error] {e}")
+            continue
+        print()
+
+        history.append((user_input, "".join(reply_parts)))
+        history = history[-CHAT_HISTORY_TURNS:]
 
 
 # ---------------------------------------------------------------------------
@@ -227,8 +340,13 @@ def retry_with_backoff(
     Raises:
         The last exception raised by fn() after all retries are exhausted.
     """
-    # TODO: implement retry loop with exponential backoff
-    raise NotImplementedError("Implement retry_with_backoff")
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception:
+            if attempt == max_retries:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
 
 
 # ---------------------------------------------------------------------------
@@ -245,13 +363,30 @@ def batch_compare(prompts: list[str]) -> list[dict]:
         List of dicts, each being the compare_models result with an extra
         key "prompt" containing the original prompt string.
     """
-    # TODO: iterate over prompts, call compare_models, and inject the original "prompt".
-    raise NotImplementedError("Implement batch_compare")
+    results = []
+    for prompt in prompts:
+        result = dict(compare_models(prompt))
+        result["prompt"] = prompt
+        results.append(result)
+    return results
 
 
 # ---------------------------------------------------------------------------
 # Bonus Task C — Format comparison table
 # ---------------------------------------------------------------------------
+_MODEL_LABELS = {
+    "gpt4o": "GPT-4o",
+    "gpt4o_mini": "GPT-4o-Mini",
+    "gemini_flash": "Gemini-Flash",
+}
+
+
+def _truncate(text: str, limit: int = 50) -> str:
+    text = " ".join(str(text).split())  # collapse newlines so the table stays intact
+    text = text.replace("|", "\\|")
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
 def format_comparison_table(results: list[dict]) -> str:
     """
     Format a list of batch compare results as a readable Markdown table string.
@@ -260,11 +395,26 @@ def format_comparison_table(results: list[dict]) -> str:
         results: List of dicts as returned by batch_compare.
 
     Returns:
-        A beautiful Markdown table string with columns:
+        A Markdown table string with columns:
         | Prompt | Model | Response (truncated) | Latency | Tokens (In/Out) | Cost (USD) |
     """
-    # TODO: Build and return the formatted table string. Truncate response to 50 chars for clean display.
-    raise NotImplementedError("Implement format_comparison_table")
+    lines = [
+        "| Prompt | Model | Response (truncated) | Latency | Tokens (In/Out) | Cost (USD) |",
+        "|---|---|---|---|---|---|",
+    ]
+    for result in results:
+        prompt = _truncate(result.get("prompt", ""))
+        for key, label in _MODEL_LABELS.items():
+            stats = result.get(key)
+            if not stats:
+                continue
+            lines.append(
+                f"| {prompt} | {label} | {_truncate(stats['response'])} "
+                f"| {stats['latency']:.2f}s "
+                f"| {stats['input_tokens']}/{stats['output_tokens']} "
+                f"| ${stats['cost']:.6f} |"
+            )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
